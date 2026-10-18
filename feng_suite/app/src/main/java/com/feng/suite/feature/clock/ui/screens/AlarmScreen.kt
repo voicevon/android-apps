@@ -82,6 +82,15 @@ fun AlarmScreen(
                         }
                     }
                 },
+                actions = {
+                    androidx.compose.material3.TextButton(
+                        onClick = {
+                            com.feng.suite.feature.clock.alarm.AlarmScheduler.openAutoLaunchSettings(context)
+                        }
+                    ) {
+                        Text("防杀设置", color = YellowPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    }
+                },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.background,
                     titleContentColor = Color.White

@@ -1,295 +1,179 @@
-# Android 深度休眠与精准闹钟唤醒技术指南 (Deep Sleep & Alarm Survival Guide)
+# Android 闹钟长夜休眠保活与故障排查实战手册 (SSOT)
 
-## 1. 概述与核心痛点 (Overview & Background)
+本手册是 `feng_suite` 闹钟模块在真实国产机型（如 `HUAWEI BRE-AL80` 等）上应对**长夜深度休眠（Doze Mode）、厂商夜间清杀（iAware / PowerGenie）及进程唤醒崩溃**的唯一技术准绳与排查 Runbook。
 
-在 Android 系统中，开发一款“必须准时唤醒并响铃”的闹钟或日程提醒类应用，面临的最严峻挑战并非业务逻辑编写，而是**系统的多层级电源管理策略**以及**各大手机厂商（如华为、小米、OPPO、vivo 等）激进的后台冻结与省电机制**。
-
-典型故障场景：
-- **白天测试一切正常**：闹钟在设置后几分钟或应用刚切后台时能准时响铃。
-- **长夜深度休眠失灵**：手机静置 4~8 小时（夜间）进入深度休眠后，早上设定的闹钟**完全不响、无声、延迟几十秒至数十分钟**，甚至直到用户手动点亮屏幕或解锁手机后才瞬间“补发”弹出。
-
-本指南深入拆解 Android 底层电源机制（Doze Mode），并总结经过实战验证的**四重穿透长夜休眠架构方案**与排查验证标准。
+下次遇到“早上闹钟没响”，**严禁从零盲目猜测或凭感觉改代码**，必须直接按第 1 节的 **5 步取证法** 在 2 分钟内定位根因。
 
 ---
 
-## 2. Android 系统休眠全景机制解析 (Doze Mode Architecture)
+## 1. 闹钟未响：2 分钟标准取证 SOP (无需重现、直接查案)
 
-自 Android 6.0 (API 23) 引入低电耗模式（Doze Mode），并在 Android 7.0+ 细化为双阶段休眠以来，系统对后台资源施加了严格限制：
+当早起发现闹钟没响时，连接 USB 调试后**在重启应用前**立即依次执行以下 5 条命令（已验证在非 Root 真机上 100% 可用）：
 
-```mermaid
-graph TD
-    A[屏幕关闭, 拔掉充电器] --> B[轻度休眠 Light Doze]
-    B -->|网络受限, 推迟 Job/Sync| C[维持短时间]
-    C -->|持续息屏且静置不移动| D[深度休眠 Deep Doze]
-    D -->|限制所有网络| E[完全电源封锁]
-    D -->|忽略普通 WakeLock| E
-    D -->|推迟标准 AlarmManager| E
-    D -->|挂起 WorkManager / JobScheduler| E
-    E --> F[维护窗口 Maintenance Window]
-    F -->|短暂恢复网络与任务, 间隔指数退避拉长| D
+### 第一步：查应用是否被系统半夜“强行停止” (`stopped=true`)
+```powershell
+adb shell "dumpsys package com.feng.suite | grep -E 'User 0:|stopped='"
+```
+- **判读标准**：
+  - 若看到 `stopped=true`：**铁证**！应用在半夜被系统（如华为 `PgNightClean`）执行了等同于 Force Stop 的强行停止。
+  - **底层后果**：Android 系统一旦将包置为 `stopped=true`，`AlarmManager` 会**无条件清空该应用名下所有待触发闹钟（包括 `setAlarmClock`）**，且禁止切非直接显式广播唤醒该应用，直到用户下次手动点开 App。
+
+### 第二步：查进程夜间死亡档案 (`ApplicationExitInfo`)
+Android 11+ 系统持久化记录了最近 15 次进程退出的精确时间、死因代码（Reason）和杀死它的凶手描述（Description）：
+```powershell
+adb shell "dumpsys activity exit-info com.feng.suite"
+```
+- **重点关注的凶手特征**：
+  - `reason=10 (USER REQUESTED)` + `description=stop com.feng.suite due to from pid 1625 iAwareF[PgNightClean]`：
+    说明不是用户手动杀的，而是华为 `system_server` (pid 1625) 的 **iAware 夜间清理引擎 (`PgNightClean`)** 在凌晨（通常在 `00:45 ~ 02:00` 之间）把应用强行停止了！
+  - `reason=4 (APP CRASH(EXCEPTION))`：
+    说明闹钟到点其实唤醒了进程，但进程在启动阶段（如 `Application.onCreate()` 或 `Receiver.onReceive()`）直接抛异常崩溃了！
+  - `reason=2 (SIGNALED) status=9` + `iAwareF[AK-LowMem-L1]` 或 `iAwareF[AK-SwapFull]`：
+    这是普通的后台缓存进程回收（`kill -9`）。注意：普通 `SIGNALED` 杀进程**不会**将应用置为 `stopped=true`，也**不会**清除 `AlarmManager` 里的硬件闹钟；只有 `reason=10 (stop ...)` 才会清空闹钟。
+
+### 第三步：查硬件闹钟当前队列与历史被取消记录 (`dumpsys alarm`)
+```powershell
+adb shell "dumpsys alarm > temp/alarm_dump.txt"
+Select-String -Path temp/alarm_dump.txt -Pattern "Next alarm clock|Next wake from idle|com.feng.suite|u0a" -Context 2,8
+```
+- **判读标准**：
+  1. 看 `Next alarm clock information` 和 `Next wake from idle` 是否有 `com.feng.suite`。
+  2. 看 `Pending alarm batches` 中是否有 `ACTION_ALARM_TRIGGER`（正常应有 `type=RTC_WAKEUP`、`flags=0x3`、`Alarm clock:` 块）。
+  3. 看 `Recent alarm history` 中本应用 UID（如 `u0a290`）下的记录：
+     若出现 `[tag=*walarm*:com.feng.suite.feature.clock.ACTION_ALARM_TRIGGER reason=unknown:6 rtc=...]`，表示闹钟在该 `rtc` 时间点被移除/取消。
+
+### 第四步：查持久化的崩溃日志 (`dropbox` & `logcat`)
+即使过了一整夜 `logcat` 缓冲区被冲掉，系统的 `dropbox` 也会持久化保存数天内的每一次 `data_app_crash`：
+```powershell
+# 1. 查 logcat 崩溃缓冲
+adb logcat -d -b crash
+
+# 2. 查系统 dropbox 历史崩溃档案（最可靠，重启也不丢）
+adb shell "dumpsys dropbox --print" > temp/dropbox_dump.txt
+Select-String -Path temp/dropbox_dump.txt -Pattern "com.feng.suite" -Context 5,25
 ```
 
-### 2.1 轻度休眠 (Light Doze) vs 深度休眠 (Deep Doze)
-
-| 状态类型 | 触发条件 | 对应用施加的限制 | 普通闹钟表现 |
-| :--- | :--- | :--- | :--- |
-| **Light Doze** | 息屏但设备可能在移动（如装在口袋走路） | 限制网络访问、推迟后台作业同步 | 普通 Alarm 仍可能触发 |
-| **Deep Doze** | 息屏、无充电、**物理静止传感器无移动**超过一定阈值（长夜安放床头） | **忽略所有 WakeLock**、切断网络、**推迟一切普通 Alarm 与 Handler**、冻结进程 | **普通闹钟被强制推迟或彻底拦截**，直到下一个维护窗口或亮屏 |
-
-### 2.2 维护窗口的指数退避 (Exponential Backoff)
-进入 Deep Doze 后，系统仅会在间隔极其漫长的“维护窗口”短时间唤醒设备。随着休眠时间推移，维护窗口的间隔会从十几分钟逐渐拉长至数小时。如果在长夜静置期间使用普通定时器，闹钟绝无按时唤醒的可能。
-
----
-
-## 3. 厂商激进省电与后台冻结 (OEM Custom Power Management)
-
-以华为（EMUI / HarmonyOS）、小米（MIUI / HyperOS）为代表的国产 ROM，在原生 Android 之上叠加了更激进的管控策略：
-
-1. **Linux cgroup 进程深度冻结 (Process Freezer)**：
-   - 应用退至后台一段时间后，其主线程及所有工作线程直接被内核级挂起，进程无法执行任何指令。
-2. **纯净后台管控 (Auto-launch Restriction)**：
-   - 禁止应用自启动、关联启动，且非系统白名单应用在后台被快速杀掉（OOM Adj 降级）。
-3. **静音策略与通知屏蔽 (DND & Audio Silencing)**：
-   - 夜间即使广播触发，若音频流通道未正确绑定闹钟专用通道（`STREAM_ALARM`），音频输出将被系统一键静音。
+### 第五步：导出应用内 SQLite 数据库核对闹钟开关与位掩码
+在非 Root 真机上，由于 `/sdcard` 与 `/data/local/tmp` 的 SELinux 跨域文件描述符限制，**必须使用管道流（`tar -cf - | cat > ...`）**导出数据库：
+```powershell
+adb shell "run-as com.feng.suite tar -cf - databases shared_prefs | cat > /data/local/tmp/app_data.tar"
+adb pull /data/local/tmp/app_data.tar temp/app_data.tar
+tar -xf temp/app_data.tar -C temp/
+python -X utf8 -c "import sqlite3, json; conn = sqlite3.connect('temp/databases/feng_clock.db'); print(json.dumps(conn.execute('SELECT * FROM alarms').fetchall(), ensure_ascii=False))"
+```
+- 核对字段：`(id, hour, minute, isEnabled, daysBitmask, label, isVibrate, snoozeMinutes, targetDevice)`。
 
 ---
 
-## 4. 穿透长夜休眠的四重核心架构方案 (The 4 Pillars)
+## 2. 历史血泪教训与旧 Wiki 勘误 (Lessons Learned & Errata)
 
-为了保证闹钟在哪怕长达 10 小时的深度休眠中依旧 100% 毫秒级准时破冰响铃，必须严格落实以下四重支柱：
+在 2026-10-18 的真机故障排查中，我们发现旧版指南存在**两处严重误导**，也是导致闹钟失灵的直接元凶：
+
+### 血泪教训一：严禁盲目给闹钟组件配置 `android:process=":alarm"` 独立子进程！
+- **旧设计的误区**：以为给 `AlarmReceiver`、`BootReceiver`、`AlarmRinger`、`RingingActivity` 加上 `android:process=":alarm"` 可以隔离主进程波动。
+- **真实灾难后果**：
+  1. **引发 `WorkManager` 未初始化必现 Crash**：
+     Android Jetpack 的 `androidx.startup.InitializationProvider` 默认**只在主进程（`com.feng.suite`）运行**，绝不会在 `:alarm` 子进程运行。当闹钟到点拉起 `:alarm` 进程时，系统首先执行 `FengApplication.onCreate()`，一旦里面调用了 `WorkManager.getInstance(this)`（如注册天气同步或心跳任务），`:alarm` 进程在 1 毫秒内直接抛出 `IllegalStateException: WorkManager is not initialized properly` 并崩溃死亡，`AlarmReceiver.onReceive()` 永远没机会执行！
+  2. **跨进程并发读写 Room 数据库导致状态丢失**：
+     Room 数据库默认不支持多进程同时读写同一套 `.db-wal` 文件。`:alarm` 进程修改单次闹钟 `isEnabled = false` 后，主进程内存中的 `StateFlow` 无法感知，反之亦然。
+  3. **触发厂商异常进程惩罚**：
+     `:alarm` 子进程连续 Crash 会被华为 `iAware` 标记为故障耗电应用，直接加剧夜间被 `PgNightClean` 强杀的概率。
+- **架构铁律**：所有闹钟组件**统一运行在默认主进程**，并在 `FengApplication.onCreate()` 中对非核心后台初始化（`WorkManager`、`MqttManager`）加 `try-catch` 异常隔离，确保任何后台组件异常都绝不阻塞 `Application` 创建。
+
+### 血泪教训二：Android 原生电池白名单 (`REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`) 拦不住华为 `PgNightClean`！
+- **旧 Wiki 的误区**：以为只要 `dumpsys deviceidle whitelist` 里有 `com.feng.suite`（即开启了原生“忽略电池优化”），长夜休眠就万事大吉。
+- **真机实测真相**：
+  在 `HUAWEI BRE-AL80` 上，即使 `com.feng.suite` 已经在 `deviceidle whitelist` 和 `Exempted bucket` 中，华为自研的 **PowerGenie / iAware 夜间清理引擎 (`PgNightClean`)** 依然会在凌晨 `00:47` 左右对未纳入华为管家手动白名单的应用执行 `Force Stop`（将其置为 `stopped=true`），从而连根拔起所有 `setAlarmClock` 硬件闹钟。
+- **双白名单铁律**：
+  在华为/荣耀（EMUI / HarmonyOS）、小米（HyperOS）等国产 ROM 上，必须同时满足两项设置：
+  1. **Android 原生 Doze 白名单**：通过 `ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` 开启。
+  2. **厂商管家“应用启动管理”手动放行**（在应用闹钟页右上角点击 **「防杀设置」** 一键直达）：
+     关闭“自动管理”，手动开启 **「允许自启动」、「允许关联启动」、「允许后台活动」**。
+
+### 旧 Wiki 其他勘误与精简说明
+1. **移除废弃的 `PowerManager.ACQUIRE_CAUSES_WAKEUP` 与 `PARTIAL_WAKE_LOCK` 混用误导**：
+   `ACQUIRE_CAUSES_WAKEUP` 对 `PARTIAL_WAKE_LOCK` 无效且已在现代 Android API 中废弃；点亮屏幕应由前台通知的 `fullScreenIntent` + `RingingActivity` 的 `setTurnScreenOn(true)` 与 `setShowWhenLocked(true)` 完成，`BroadcastReceiver` 中仅需纯净的 `PARTIAL_WAKE_LOCK` 保活 CPU 10 秒以衔接 `startForegroundService`。
+2. **修正音频流配置**：
+   现代 Android 仅需 `AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).setFlags(AudioAttributes.FLAG_AUDIBILITY_ENFORCED).build()`，无需混用已废弃的 `setAudioStreamType`。
+
+---
+
+## 3. 当前生产级四重唤醒架构 (The 4 Pillars Architecture)
 
 ```mermaid
 sequenceDiagram
     participant HW as 底层硬件 RTC
     participant AM as AlarmManager
-    participant BR as AlarmReceiver
-    participant WL as PowerManager (WakeLock)
+    participant BR as AlarmReceiver (主进程)
     participant SVC as AlarmRinger (前台服务)
-    participant UI as 全屏亮屏界面
+    participant UI as RingingActivity (锁屏全屏)
 
-    AM->>HW: setAlarmClock(AlarmClockInfo, PendingIntent) [注册硬件级唤醒]
-    Note over HW: 设备长夜深度休眠 (Deep Doze)
-    HW->>BR: 到点触发 RTC_WAKEUP 广播
-    BR->>WL: 获取 PARTIAL_WAKE_LOCK (保活 CPU)
-    BR->>SVC: 启动前台服务 (Media Playback)
-    SVC->>UI: 派发 fullScreenIntent (点亮屏幕 + 锁屏上浮显示)
-    SVC->>SVC: AudioAttributes(USAGE_ALARM) 强制最高音量响铃
-    SVC->>WL: 释放 WakeLock
+    AM->>HW: setAlarmClock(AlarmClockInfo, PendingIntent)
+    Note over HW: 设备长夜休眠 (Doze Mode)
+    HW->>BR: 到点触发 ACTION_ALARM_TRIGGER
+    BR->>BR: acquire PARTIAL_WAKE_LOCK (10s 桥接锁)
+    BR->>SVC: startForegroundService(ACTION_START)
+    BR->>AM: goAsync() + 重复闹钟立即计算并注册下一次 setAlarmClock
+    SVC->>SVC: startForeground(MEDIA_PLAYBACK) + 持有服务级 WakeLock
+    SVC->>UI: fullScreenIntent + startActivity 点亮屏幕并穿透锁屏
+    SVC->>SVC: MediaPlayer(USAGE_ALARM) 循环响铃 + Vibrator 振动
 ```
 
-### 支柱一：`AlarmManager.setAlarmClock()` —— 硬件 RTC 特权级唤醒
-
-绝不要使用普通的 `set()`、`setExact()`，甚至不要依赖 `setExactAndAllowWhileIdle()`！
-
-- **为什么不用 `setExactAndAllowWhileIdle()`？**
-  Android 官方明确规定：系统对 `setExactAndAllowWhileIdle` 施加了频次限制（每个应用每 9 分钟最多触发一次），并且在深度 Doze 下不能点亮系统状态栏闹钟图标，厂商省电策略极易将其延迟。
-- **唯一真正可靠的 API：`setAlarmClock()`**
-  ```kotlin
-  val alarmClockInfo = AlarmManager.AlarmClockInfo(
-      triggerTimeMillis,
-      showIntent // 用户在系统锁屏/状态栏点击闹钟图标时打开的界面
-  )
-  alarmManager.setAlarmClock(alarmClockInfo, operationPendingIntent)
-  ```
-  **核心机理**：
-  - 系统将其标记为**用户明确感知的真实物理闹钟**（User-facing Alarm）。
-  - 底层直接写入 Linux 硬件 RTC（`Next wake from idle: ...`）。
-  - 自动在手机状态栏右上角常驻显示“闹钟图标”，厂商系统会给予最高级别的抗休眠与防杀豁免权。
+1. **硬件 RTC 级排期 ([`AlarmScheduler.kt`](file:///d:/Software/android-apps/feng_suite/app/src/main/java/com/feng/suite/feature/clock/alarm/AlarmScheduler.kt))**：
+   - 唯一使用 `alarmManager.setAlarmClock(AlarmClockInfo(triggerTime, showPendingIntent), pendingIntent)`。
+   - 具备最高级别系统豁免权，状态栏显示闹钟图标，底层写入内核 `RTC_WAKEUP`。
+2. **广播桥接与原子续订 ([`AlarmReceiver.kt`](file:///d:/Software/android-apps/feng_suite/app/src/main/java/com/feng/suite/feature/clock/receiver/AlarmReceiver.kt))**：
+   - `onReceive` 第一时间获取 10 秒 `PARTIAL_WAKE_LOCK`，立即拉起 `AlarmRinger` 前台服务。
+   - 使用 `goAsync()` 在 IO 协程中更新数据库：单次闹钟置为 `isEnabled = false`；重复闹钟（`daysBitmask != 0`）立即调用 `scheduler.schedule(alarm)` 注册下一个周期的闹钟。
+3. **开机/校时/升级自愈 ([`BootReceiver.kt`](file:///d:/Software/android-apps/feng_suite/app/src/main/java/com/feng/suite/feature/clock/receiver/BootReceiver.kt))**：
+   - 监听 `BOOT_COMPLETED`、`QUICKBOOT_POWERON`、`MY_PACKAGE_REPLACED`、`TIME_SET`、`TIMEZONE_CHANGED`，全量重排所有本机开启的闹钟。
+4. **前台服务响铃与锁屏穿透 ([`AlarmRinger.kt`](file:///d:/Software/android-apps/feng_suite/app/src/main/java/com/feng/suite/feature/clock/alarm/AlarmRinger.kt) & [`RingingActivity.kt`](file:///d:/Software/android-apps/feng_suite/app/src/main/java/com/feng/suite/feature/clock/ui/screens/RingingActivity.kt))**：
+   - 5 秒内挂载 `FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK` 高优通知（`IMPORTANCE_HIGH`、`CATEGORY_ALARM`、`setBypassDnd(true)`、`fullScreenIntent`）。
+   - `MediaPlayer` 失败时自动回退至系统 `Ringtone`，强制绑定 `USAGE_ALARM` 通道穿透静音与勿扰模式。
 
 ---
 
-### 支柱二：`WakeLock` 链式保活 —— 杜绝广播执行间隙 CPU 复睡
+## 4. 如果明天早上还是不响：下一步深度排查预案 (Next-Step Playbook)
 
-当硬件 RTC 触发广播到系统启动 Service 之间，存在几毫秒至数百毫秒的空隙。如果此时 CPU 重新休眠，Service 将无法执行。
+如果完成了上述单进程修复 + 华为“防杀设置（手动管理三项全开）”后，后续仍出现不响或异常，**不要重头排查，直接按以下 4 个进阶方向逐一深挖**：
 
-必须在 `BroadcastReceiver.onReceive()` 中立即获取 `PARTIAL_WAKE_LOCK`，确保 CPU 全程运转：
+### 方向 A：排查是否是后台常驻 `MqttManager` 触发了华为 `PowerGenie` 的“夜间高耗电强杀阈值”
+- **原理怀疑**：
+  在华为 EMUI/HarmonyOS 中，即便用户在“应用启动管理”中打开了手动管理（允许后台活动），如果应用在夜间息屏期间持续持有唤醒锁、频繁唤醒 CPU 或因网络波动高频重连 TCP（如 `MqttClient` 断线重连风暴），华为底层的 `PowerGenie`（耗电精灵）仍可能触发**强制超标熔断**，在凌晨执行 `PgNightClean` 强杀。
+- **如何取证验证**：
+  1. 早上第一时间跑 `adb shell "dumpsys activity exit-info com.feng.suite"`。
+  2. 如果开启了“应用启动管理 -> 手动管理”后，依然看到凌晨有 `iAwareF[PgNightClean]` 或 `PowerGenie` 杀进程记录：
+     说明正是后台常驻进程（`MqttManager` TCP 长连接）在夜间招惹了华为耗电清杀系统！
+- **根治方案**：
+  - **息屏/夜间静默策略**：由于 `setAlarmClock` 依靠的是系统底层硬件 `RTC_WAKEUP` 唤醒，**闹钟本身根本不需要 App 进程在夜间保活运行**！相反，App 在后台跑得越欢，越容易被华为直接 `Force Stop`（连坐清空闹钟）。
+  - 如果证实是后台常驻引起 `PgNightClean`，应在夜间（或退至后台一段时间后）主动断开 `MqttManager` 长连接，让主进程干净休眠或自然进入 Cached 状态，把夜间唤醒完全交给系统硬件 `AlarmManager`。
 
-```kotlin
-class AlarmReceiver : BroadcastReceiver() {
-    override fun onReceive(context: Context, intent: Intent) {
-        val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
-        val wakeLock = powerManager.newWakeLock(
-            PowerManager.PARTIAL_WAKE_LOCK,
-            "myapp:AlarmWakeLock"
-        ).apply {
-            setReferenceCounted(false)
-            acquire(3 * 60 * 1000L) // 设置超时安全阀（如3分钟），防止异常耗尽电池
-        }
+### 方向 B：排查是否触发到了点了，但“锁屏未弹窗”或“无声”
+- **如何取证验证**：
+  查看 `dumpsys alarm` 中 `u0a290` 的 `Alarm Stats` 计数是否增加，或者查看早上闹钟时间点附近是否有通知栏残留通知。
+- **可能原因与对策**：
+  1. **华为后台弹窗权限 (`POPUP_BACKGROUND_WINDOW`) 被拒**：
+     虽然 `AndroidManifest.xml` 已获授 `USE_FULL_SCREEN_INTENT` 和 `POPUP_BACKGROUND_WINDOW`，但部分华为系统如果关闭了通知横幅权限，`fullScreenIntent` 只会在下拉通知栏静默显示而不点亮全屏。
+  2. **系统默认闹钟铃声 URI 为空或无权限读取**：
+     若 `RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)` 返回的厂商内置铃声需要特殊 URI 权限导致 `MediaPlayer` 与 `Ringtone` 双双静默失败，下一步应在 `res/raw/` 下内置一段兜底 MP3/OGG 音频资源，当系统铃声加载抛异常时直接播放内置音频，确保 100% 出声。
 
-        try {
-            // 启动前台响铃服务
-            val serviceIntent = Intent(context, AlarmRinger::class.java).apply {
-                putExtras(intent)
-            }
-            ContextCompat.startForegroundService(context, serviceIntent)
-        } finally {
-            // 确保移交或安全释放
-        }
-    }
-}
-```
+### 方向 C：排查 Room 数据库 `fallbackToDestructiveMigration` 引发的数据清空
+- **如何取证验证**：
+  用第 1 节第五步的命令导出 `feng_clock.db`，检查 `alarms` 表是否为空。
+- **可能原因与对策**：
+  如果开发迭代中升级了 `AlarmDatabase` 的 `version` 而未写显式 `Migration`，首次启动时数据库会被清空。
 
----
-
-### 支柱三：前台服务与锁屏全屏穿透 (`fullScreenIntent`)
-
-Android 10+ 严格限制后台启动 Activity。必须通过**前台服务 + 高优先级通知 + fullScreenIntent** 实现锁屏点亮弹窗：
-
-#### 1. Activity 锁屏显示配置 (Manifest 或代码)：
-```kotlin
-override fun onCreate(savedInstanceState: Bundle?) {
-    super.onCreate(savedInstanceState)
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-        setShowWhenLocked(true)
-        setTurnScreenOn(true)
-    } else {
-        window.addFlags(
-            WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-            WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
-            WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
-        )
-    }
-    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-}
-```
-
-#### 2. 全屏通知配置：
-```kotlin
-val fullScreenPendingIntent = PendingIntent.getActivity(
-    context, alarmId, fullScreenIntent,
-    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-)
-
-val notification = NotificationCompat.Builder(context, CHANNEL_ID)
-    .setSmallIcon(R.drawable.ic_alarm)
-    .setContentTitle("闹钟响铃")
-    .setPriority(NotificationCompat.PRIORITY_MAX)
-    .setCategory(NotificationCompat.CATEGORY_ALARM)
-    .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-    .setFullScreenIntent(fullScreenPendingIntent, true) // 核心：锁屏直接全屏覆盖
-    .build()
-
-startForeground(NOTIFICATION_ID, notification)
-```
-
----
-
-### 支柱四：音频通道与勿扰/静音穿透 (AudioAttributes)
-
-很多时候闹钟准时触发了，但用户却“听不到声音”，是因为音频被路由到了通话或媒体通道，或者被系统勿扰模式屏蔽。
-
-必须将 `MediaPlayer` / `SoundPool` 的音频属性显式绑定为 `USAGE_ALARM`：
-
-```kotlin
-val audioAttributes = AudioAttributes.Builder()
-    .setUsage(AudioAttributes.USAGE_ALARM)                         // 标识为闹钟
-    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)     // 提示音类型
-    .setFlags(AudioAttributes.FLAG_AUDIBILITY_ENFORCED)            // 强制出声（忽略系统静音）
-    .build()
-
-mediaPlayer.setAudioAttributes(audioAttributes)
-mediaPlayer.setAudioStreamType(AudioManager.STREAM_ALARM)
-```
-
-**关键优势**：
-- 走独立的系统闹钟音量滑块，用户手机即使静音/振动，闹钟通道依然能按闹钟预设音量播放。
-- 自动穿透 Android 原生勿扰模式 (Do Not Disturb, DND) 的音频静音策略。
-
----
-
-## 5. 重复周期的长效排期闭环 (Recurring Scheduling)
-
-Android 的 `setRepeating()` 在 API 19+ 变成了非精确时间。对于周期性闹钟（如“每周一至周五 07:30”），**必须采用单次精确排期 + 触发后原子再排期**模式：
-
-```kotlin
-fun calculateNextTriggerTime(hour: Int, minute: Int, daysOfWeek: Int): Long {
-    val now = Calendar.getInstance()
-    var target = Calendar.getInstance().apply {
-        set(Calendar.HOUR_OF_DAY, hour)
-        set(Calendar.MINUTE, minute)
-        set(Calendar.SECOND, 0)
-        set(Calendar.MILLISECOND, 0)
-    }
-
-    if (daysOfWeek == 0) {
-        // 单次闹钟：如果今天已过，则顺延到明天
-        if (target.before(now)) {
-            target.add(Calendar.DAY_OF_YEAR, 1)
-        }
-        return target.timeInMillis
-    }
-
-    // 重复闹钟：按星期掩码计算下一个匹配日（从当天开始向后循环 7 天）
-    for (i in 0..7) {
-        val checkCalendar = (target.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, i) }
-        val dayOfWeekBit = 1 shl (checkCalendar.get(Calendar.DAY_OF_WEEK) - 1)
-        if ((daysOfWeek and dayOfWeekBit) != 0) {
-            if (checkCalendar.after(now)) {
-                return checkCalendar.timeInMillis
-            }
-        }
-    }
-    return target.timeInMillis
-}
-```
-
-**触发后的原子续订**：
-- 当当天闹铃触发时，立即在 `AlarmReceiver` 或持久层（Room）中重新计算下一次触发时间，并**再次调用 `setAlarmClock()`**。
-- 监听四大系统事件广播，防止时间失真：
-  - `ACTION_BOOT_COMPLETED`（关机重启后恢复排期）
-  - `ACTION_TIME_SET`（用户手动更改系统时间）
-  - `ACTION_TIMEZONE_CHANGED`（时区变更）
-  - `ACTION_MY_PACKAGE_REPLACED`（应用升级覆盖安装）
-
----
-
-## 6. ADB 调试与休眠排查命令集 (Verification Cheat Sheet)
-
-在真机上验证深度休眠唤醒能力，无需苦等一整夜，可通过 ADB 强制模拟深度休眠。
-
-### 6.1 查看当前系统硬件 RTC 唤醒锁状态
+### 方向 D：现场模拟深度休眠与闹钟触发测试命令
+在白天修改任何闹钟代码后，必须使用以下命令在真机上做一次闭环验证：
 ```powershell
-# 查看系统下一个从休眠中唤醒硬件的精确时间与归属包名
-adb shell dumpsys alarm | grep -E "Next wake from idle|Pending alarm"
-```
-> **成功标志**：若输出包含 `Next wake from idle: ... {com.your.package/com.your.receiver}`，即表示已经成功注册入 CPU 硬件 RTC 唤醒队列！
+# 1. 设置一个 2 分钟后的闹钟，然后确认是否写入硬件队列：
+adb shell "dumpsys alarm | grep -A 10 'Next wake from idle'"
 
-### 6.2 强制设备步进至深度休眠 (Deep Doze)
-```powershell
-# 1. 拔掉 USB 供电模拟（假拔线）
+# 2. 模拟拔掉电源并强制进入 Deep Doze 深度休眠：
 adb shell dumpsys battery unplug
-
-# 2. 息屏
 adb shell input keyevent 26
-
-# 3. 强制设备直接进入 Deep Doze 状态
 adb shell dumpsys deviceidle force-idle deep
 
-# 4. 查看当前 Doze 状态 (应显示 IDLE 或 IDLE_MAINTENANCE)
-adb shell dumpsys deviceidle step
-```
-
-### 6.3 检查电池优化白名单 (Battery Optimizations)
-```powershell
-# 查询应用是否在 Doze 白名单中
-adb shell dumpsys deviceidle whitelist | grep com.your.package
-
-# 弹出系统电池白名单申请对话框（引导用户开启）
-# Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))
-```
-
-### 6.4 恢复设备电量状态
-```powershell
+# 3. 等待 2 分钟观察锁屏是否亮起并响铃，测试完毕后恢复电池状态：
 adb shell dumpsys battery reset
 ```
-
----
-
-## 7. 最佳工程实践 Checklist (Production Checklist)
-
-- [x] **API 选用**：坚持使用 `AlarmManager.setAlarmClock()`，坚决放弃不可靠的模糊定时。
-- [x] **系统状态栏标识**：确保手机状态栏显示闹钟小图标，以此换取系统与厂商的最高豁免权。
-- [x] **全屏亮屏意图**：Notification 设置 `setFullScreenIntent()`，Activity 声明 `setShowWhenLocked(true)` 与 `setTurnScreenOn(true)`。
-- [x] **音频强制策略**：`AudioAttributes` 必须包含 `USAGE_ALARM`，流类型指定 `STREAM_ALARM`。
-- [x] **广播 CPU 锁**：`BroadcastReceiver` 收到瞬间即持有 `PARTIAL_WAKE_LOCK`，防止 Service 启动前 CPU 掉进睡眠。
-- [x] **自愈广播全监听**：开机（`BOOT_COMPLETED`）、校时（`TIME_SET`）、时区变更（`TIMEZONE_CHANGED`）全量重新对齐排期。

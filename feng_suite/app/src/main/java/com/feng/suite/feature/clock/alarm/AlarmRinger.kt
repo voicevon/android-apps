@@ -27,7 +27,6 @@ import com.feng.suite.feature.clock.ui.screens.RingingActivity
 /**
  * 闹钟前台响铃核心服务
  *
- * 运行于 :alarm 独立保护子进程。
  * 通过 startForeground 挂载媒体播放前台服务与最高优先级通知，
  * 彻底防止 Android 深度休眠 (Doze Mode) 及厂商激进策略冻结进程与掐断铃声。
  */

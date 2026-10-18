@@ -147,6 +147,53 @@ class AlarmScheduler(private val context: Context) {
         }
 
         /**
+         * 跳转厂商（华为/荣耀/小米等）应用自启动与后台防清理管理页面，防止夜间 PgNightClean 强行停止应用清空闹钟
+         */
+        fun openAutoLaunchSettings(context: Context) {
+            val candidates = listOf(
+                android.content.ComponentName(
+                    "com.huawei.systemmanager",
+                    "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"
+                ),
+                android.content.ComponentName(
+                    "com.huawei.systemmanager",
+                    "com.huawei.systemmanager.optimize.process.ProtectActivity"
+                ),
+                android.content.ComponentName(
+                    "com.huawei.systemmanager",
+                    "com.huawei.systemmanager.appcontrol.activity.StartupAppControlActivity"
+                ),
+                android.content.ComponentName(
+                    "com.hihonor.systemmanager",
+                    "com.hihonor.systemmanager.startupmgr.ui.StartupNormalAppListActivity"
+                ),
+                android.content.ComponentName(
+                    "com.miui.securitycenter",
+                    "com.miui.permcenter.autostart.AutoStartManagementActivity"
+                )
+            )
+            for (comp in candidates) {
+                try {
+                    val intent = Intent().apply {
+                        component = comp
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                    }
+                    context.startActivity(intent)
+                    return
+                } catch (_: Exception) {
+                }
+            }
+            try {
+                val fallback = Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = android.net.Uri.parse("package:${context.packageName}")
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                }
+                context.startActivity(fallback)
+            } catch (_: Exception) {
+            }
+        }
+
+        /**
          * 计算并生成类似 Fossify Clock 顶部的下一次闹钟倒计时文本
          */
         fun formatNextAlarmCountdown(alarms: List<AlarmEntity>): String? {

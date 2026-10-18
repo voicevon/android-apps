@@ -13,12 +13,18 @@ class FengApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannels()
-        // 注册天气每小时后台同步
-        WeatherUpdateWorker.enqueuePeriodicWork(this)
-        // 注册设备每小时 MQTT 在线心跳包
-        HeartbeatWorker.enqueuePeriodicWork(this)
-        // 初始化 MQTT 跨设备同步
-        MqttManager.init(this)
+        try {
+            // 注册天气每小时后台同步
+            WeatherUpdateWorker.enqueuePeriodicWork(this)
+            // 注册设备每小时 MQTT 在线心跳包
+            HeartbeatWorker.enqueuePeriodicWork(this)
+        } catch (_: Exception) {
+        }
+        try {
+            // 初始化 MQTT 跨设备同步
+            MqttManager.init(this)
+        } catch (_: Exception) {
+        }
     }
 
     private fun createNotificationChannels() {

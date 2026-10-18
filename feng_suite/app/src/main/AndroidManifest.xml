@@ -43,20 +43,18 @@
             </intent-filter>
         </activity>
 
-        <!-- 闹钟全屏亮屏响铃界面，独立进程与最高特权显示 -->
+        <!-- 闹钟全屏亮屏响铃界面，最高特权显示 -->
         <activity
             android:name=".feature.clock.ui.screens.RingingActivity"
             android:exported="false"
-            android:process=":alarm"
             android:showWhenLocked="true"
             android:turnScreenOn="true"
             android:theme="@style/Theme.FengSuite" />
 
-        <!-- 闹钟独立子进程广播接收器，彻底防止主进程波动影响闹钟触发 -->
+        <!-- 闹钟广播接收器 -->
         <receiver
             android:name=".feature.clock.receiver.AlarmReceiver"
-            android:exported="false"
-            android:process=":alarm">
+            android:exported="false">
             <intent-filter>
                 <action android:name="com.feng.suite.feature.clock.ACTION_ALARM_TRIGGER" />
                 <action android:name="com.feng.suite.feature.clock.ACTION_SNOOZE" />
@@ -67,10 +65,11 @@
         <!-- 系统开机自愈、时间校准广播接收器 -->
         <receiver
             android:name=".feature.clock.receiver.BootReceiver"
-            android:exported="true"
-            android:process=":alarm">
+            android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
                 <action android:name="android.intent.action.TIME_SET" />
                 <action android:name="android.intent.action.TIMEZONE_CHANGED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
@@ -82,12 +81,11 @@
             android:name=".feature.todo.reminder.TodoReminderReceiver"
             android:exported="false" />
 
-        <!-- 闹钟前台响铃服务，运行于 :alarm 独立保护子进程 -->
+        <!-- 闹钟前台响铃服务 -->
         <service
             android:name=".feature.clock.alarm.AlarmRinger"
             android:exported="false"
-            android:foregroundServiceType="mediaPlayback"
-            android:process=":alarm" />
+            android:foregroundServiceType="mediaPlayback" />
 
     </application>
 
