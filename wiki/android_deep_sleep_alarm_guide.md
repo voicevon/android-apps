@@ -24,12 +24,14 @@ Android 11+ 系统持久化记录了最近 15 次进程退出的精确时间、�
 adb shell "dumpsys activity exit-info com.feng.suite"
 ```
 - **重点关注的凶手特征**：
+  - `reason=10 (USER REQUESTED)` + `description=remove task`：
+    **华为头号隐藏杀手**！用户在多任务列表上滑划掉了未加锁的 Feng Suite 卡片（或点了底部垃圾桶一键清理）。在华为 EMUI/HarmonyOS 上，划掉未加锁应用的卡片后，系统会在约 20 分钟后的睡眠维护窗口（如凌晨 `02:06`）**直接强制注销该应用在 `AlarmManager` 中的所有硬件闹钟（`reason=unknown:6`）**！
   - `reason=10 (USER REQUESTED)` + `description=stop com.feng.suite due to from pid 1625 iAwareF[PgNightClean]`：
     说明不是用户手动杀的，而是华为 `system_server` (pid 1625) 的 **iAware 夜间清理引擎 (`PgNightClean`)** 在凌晨（通常在 `00:45 ~ 02:00` 之间）把应用强行停止了！
   - `reason=4 (APP CRASH(EXCEPTION))`：
     说明闹钟到点其实唤醒了进程，但进程在启动阶段（如 `Application.onCreate()` 或 `Receiver.onReceive()`）直接抛异常崩溃了！
   - `reason=2 (SIGNALED) status=9` + `iAwareF[AK-LowMem-L1]` 或 `iAwareF[AK-SwapFull]`：
-    这是普通的后台缓存进程回收（`kill -9`）。注意：普通 `SIGNALED` 杀进程**不会**将应用置为 `stopped=true`，也**不会**清除 `AlarmManager` 里的硬件闹钟；只有 `reason=10 (stop ...)` 才会清空闹钟。
+    这是普通的后台缓存进程回收（`kill -9`）。注意：普通 `SIGNALED` 杀进程**不会**将应用置为 `stopped=true`，也**不会**清除 `AlarmManager` 里的硬件闹钟；只有 `reason=10 (remove task / stop ...)` 才会清空闹钟。
 
 ### 第三步：查硬件闹钟当前队列与历史被取消记录 (`dumpsys alarm`)
 ```powershell
@@ -90,11 +92,23 @@ python -X utf8 -c "import sqlite3, json; conn = sqlite3.connect('temp/databases/
   2. **厂商管家“应用启动管理”手动放行**（在应用闹钟页右上角点击 **「防杀设置」** 一键直达）：
      关闭“自动管理”，手动开启 **「允许自启动」、「允许关联启动」、「允许后台活动」**。
 
-### 旧 Wiki 其他勘误与精简说明
-1. **移除废弃的 `PowerManager.ACQUIRE_CAUSES_WAKEUP` 与 `PARTIAL_WAKE_LOCK` 混用误导**：
-   `ACQUIRE_CAUSES_WAKEUP` 对 `PARTIAL_WAKE_LOCK` 无效且已在现代 Android API 中废弃；点亮屏幕应由前台通知的 `fullScreenIntent` + `RingingActivity` 的 `setTurnScreenOn(true)` 与 `setShowWhenLocked(true)` 完成，`BroadcastReceiver` 中仅需纯净的 `PARTIAL_WAKE_LOCK` 保活 CPU 10 秒以衔接 `startForegroundService`。
-2. **修正音频流配置**：
-   现代 Android 仅需 `AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).setFlags(AudioAttributes.FLAG_AUDIBILITY_ENFORCED).build()`，无需混用已废弃的 `setAudioStreamType`。
+### 血泪教训三：严禁将 `PARTIAL_WAKE_LOCK` 与 `ACQUIRE_CAUSES_WAKEUP` 按位或（导致 `newWakeLock` 100% 抛异常拿不到 CPU 锁）！
+- **代码隐患**：
+  在 `PowerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP, tag)` 中，Android Framework 的 `PowerManager.validateWakeLockParameters()` 硬性规定：`ACQUIRE_CAUSES_WAKEUP` 严禁与 `PARTIAL_WAKE_LOCK` 组合，否则**直接抛出 `IllegalArgumentException: Must specify a valid wake lock level`**！
+- **灾难后果**：
+  如果外层包了 `try { ... } catch (_: Exception) {}`，异常被静默吞掉，`wakeLock` 实际上为 `null`。白天手机未进入深度睡眠所以能跑完；凌晨深度睡眠下 RTC 刚唤醒 CPU 几毫秒，`onReceive` 和 `AlarmRinger` 处于零 `WakeLock` 裸奔状态，CPU 瞬间复睡！
+- **铁律**：CPU 保活锁必须使用纯粹的 `PowerManager.PARTIAL_WAKE_LOCK`（绝对不加 `ACQUIRE_CAUSES_WAKEUP`）。
+
+### 血泪教训四：华为跳转“应用启动管理”严禁用显式 `ComponentName`，以及多任务卡片必须下拉加锁！
+- **华为 `USE_COMPONENT` 权限陷阱**：
+  在华为 EMUI/HarmonyOS 上，若直接按 `ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity")` 显式启动，会被系统拦截并报错：`Permission Denial: requires com.huawei.permission.external_app_settings.USE_COMPONENT`。
+  **正确做法**：必须使用华为公开的隐式 Action：`Intent("huawei.intent.action.HSM_BOOTAPP_MANAGER")`（或 `HSM_STARTUPAPP_MANAGER`），无需私有权限即可 100% 直接拉起华为「应用启动管理」页面。
+- **华为多任务划卡 (`remove task`) 延迟 20 分钟抹除硬件闹钟陷阱**：
+  2026-11-26 凌晨真机取证发现：用户在 `01:44:44` 睡前划掉了多任务卡片（`reason=10, description=remove task`），华为系统在 `02:06:06` 进入深度睡眠维护时，直接将该应用在 `AlarmManager` 里的 `06:30` 硬件闹钟注销（`reason=unknown:6`）。
+  **华为手机必做三件套**：
+  1. 原生电池优化豁免（应用内横幅一键开启）。
+  2. 点击闹钟页右上角 **「防杀设置」** -> 将 Feng Suite 设为手动管理（自启动、关联启动、后台活动三项全开）。
+  3. **在多任务界面按住 Feng Suite 卡片向下拉，挂上「小锁图标」**，睡前清理后台时绝不可把 Feng Suite 划掉！
 
 ---
 

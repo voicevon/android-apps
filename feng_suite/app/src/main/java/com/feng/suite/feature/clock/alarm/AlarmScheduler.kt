@@ -5,8 +5,17 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import com.feng.suite.core.mqtt.MqttManager
+import com.feng.suite.feature.clock.data.AlarmDatabase
 import com.feng.suite.feature.clock.data.AlarmEntity
 import com.feng.suite.feature.clock.receiver.AlarmReceiver
+import com.feng.suite.feature.clock.ui.screens.RingingActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class AlarmScheduler(private val context: Context) {
     private val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
@@ -17,16 +26,10 @@ class AlarmScheduler(private val context: Context) {
             return
         }
 
-        // 检查 Android 12+ 精确闹钟权限
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            if (!alarmManager.canScheduleExactAlarms()) {
-                // 如果未获精确闹钟权限，回退为非精确调度或提醒
-            }
-        }
-
         val triggerTime = alarm.calculateNextTriggerTime()
         val intent = Intent(context, AlarmReceiver::class.java).apply {
             action = AlarmReceiver.ACTION_ALARM_TRIGGER
+            addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
             putExtra(AlarmReceiver.EXTRA_ALARM_ID, alarm.id)
             putExtra(AlarmReceiver.EXTRA_ALARM_HOUR, alarm.hour)
             putExtra(AlarmReceiver.EXTRA_ALARM_MINUTE, alarm.minute)
@@ -53,13 +56,20 @@ class AlarmScheduler(private val context: Context) {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val triggerStr = SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()).format(Date(triggerTime))
         // 使用 Android 官方最高优先级 setAlarmClock：豁免 Doze 深度休眠，常驻系统锁屏与状态栏闹钟图标
         try {
             val alarmClockInfo = AlarmManager.AlarmClockInfo(triggerTime, showPendingIntent)
             alarmManager.setAlarmClock(alarmClockInfo, pendingIntent)
-        } catch (_: SecurityException) {
+            AlarmDiagLogger.log(
+                context,
+                "Scheduler",
+                "setAlarmClock ok id=${alarm.id} (${String.format("%02d:%02d", alarm.hour, alarm.minute)}) -> $triggerStr"
+            )
+        } catch (e: SecurityException) {
             // Android 12+ 极端未授权场景回退
             alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerTime, pendingIntent)
+            AlarmDiagLogger.log(context, "Scheduler", "setAlarmClock fallback id=${alarm.id}: ${e.message}")
         }
     }
 
@@ -67,6 +77,7 @@ class AlarmScheduler(private val context: Context) {
         val triggerTime = System.currentTimeMillis() + (minutes * 60 * 1000L)
         val intent = Intent(context, AlarmReceiver::class.java).apply {
             action = AlarmReceiver.ACTION_ALARM_TRIGGER
+            addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
             putExtra(AlarmReceiver.EXTRA_ALARM_ID, alarmId)
             putExtra(AlarmReceiver.EXTRA_ALARM_LABEL, if (label.isNotBlank()) "$label (贪睡)" else "贪睡闹钟")
             putExtra(AlarmReceiver.EXTRA_IS_VIBRATE, isVibrate)
@@ -80,7 +91,7 @@ class AlarmScheduler(private val context: Context) {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val showIntent = Intent(context, com.feng.suite.MainActivity::class.java).apply {
+        val showIntent = Intent(context, RingingActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
         val showPendingIntent = PendingIntent.getActivity(
@@ -90,11 +101,14 @@ class AlarmScheduler(private val context: Context) {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val triggerStr = SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()).format(Date(triggerTime))
         try {
             val alarmClockInfo = AlarmManager.AlarmClockInfo(triggerTime, showPendingIntent)
             alarmManager.setAlarmClock(alarmClockInfo, pendingIntent)
-        } catch (_: SecurityException) {
+            AlarmDiagLogger.log(context, "Scheduler", "scheduleSnooze ok id=$alarmId -> $triggerStr")
+        } catch (e: SecurityException) {
             alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerTime, pendingIntent)
+            AlarmDiagLogger.log(context, "Scheduler", "scheduleSnooze fallback id=$alarmId: ${e.message}")
         }
     }
 
@@ -113,6 +127,7 @@ class AlarmScheduler(private val context: Context) {
         if (pendingIntent != null) {
             alarmManager.cancel(pendingIntent)
             pendingIntent.cancel()
+            AlarmDiagLogger.log(context, "Scheduler", "cancel id=$alarmId")
         }
     }
 
@@ -147,22 +162,30 @@ class AlarmScheduler(private val context: Context) {
         }
 
         /**
-         * 跳转厂商（华为/荣耀/小米等）应用自启动与后台防清理管理页面，防止夜间 PgNightClean 强行停止应用清空闹钟
+         * 跳转厂商（华为/荣耀/小米等）应用自启动与后台防清理管理页面。
+         * 注意：华为 StartupNormalAppListActivity 若直接按 ComponentName 显式启动会因缺少
+         * com.huawei.permission.external_app_settings.USE_COMPONENT 被系统拒绝，必须优先使用公开 Action！
          */
         fun openAutoLaunchSettings(context: Context) {
-            val candidates = listOf(
-                android.content.ComponentName(
-                    "com.huawei.systemmanager",
-                    "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"
-                ),
-                android.content.ComponentName(
-                    "com.huawei.systemmanager",
-                    "com.huawei.systemmanager.optimize.process.ProtectActivity"
-                ),
-                android.content.ComponentName(
-                    "com.huawei.systemmanager",
-                    "com.huawei.systemmanager.appcontrol.activity.StartupAppControlActivity"
-                ),
+            val actionCandidates = listOf(
+                "huawei.intent.action.HSM_BOOTAPP_MANAGER",
+                "huawei.intent.action.HSM_STARTUPAPP_MANAGER",
+                "huawei.intent.action.POWER_MANAGER"
+            )
+            for (act in actionCandidates) {
+                try {
+                    val intent = Intent(act).apply {
+                        addCategory(Intent.CATEGORY_DEFAULT)
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                    }
+                    context.startActivity(intent)
+                    AlarmDiagLogger.log(context, "Settings", "Opened OEM settings via action=$act")
+                    return
+                } catch (_: Exception) {
+                }
+            }
+
+            val componentCandidates = listOf(
                 android.content.ComponentName(
                     "com.hihonor.systemmanager",
                     "com.hihonor.systemmanager.startupmgr.ui.StartupNormalAppListActivity"
@@ -172,7 +195,7 @@ class AlarmScheduler(private val context: Context) {
                     "com.miui.permcenter.autostart.AutoStartManagementActivity"
                 )
             )
-            for (comp in candidates) {
+            for (comp in componentCandidates) {
                 try {
                     val intent = Intent().apply {
                         component = comp
@@ -190,6 +213,36 @@ class AlarmScheduler(private val context: Context) {
                 }
                 context.startActivity(fallback)
             } catch (_: Exception) {
+            }
+        }
+
+        /**
+         * 异步重排所有已启用的本机闹钟（用于开机、时间变更、多任务划卡自愈等场景）
+         */
+        fun rescheduleAllEnabledAsync(context: Context, reason: String) {
+            val appCtx = context.applicationContext ?: context
+            CoroutineScope(Dispatchers.IO).launch {
+                try {
+                    val db = AlarmDatabase.getInstance(appCtx)
+                    val enabledAlarms = db.alarmDao().getEnabledAlarms()
+                    val myDevice = MqttManager.config.value.deviceName
+                    val scheduler = AlarmScheduler(appCtx)
+                    var count = 0
+                    for (alarm in enabledAlarms) {
+                        val isForLocal = alarm.targetDevice.isBlank() ||
+                            alarm.targetDevice == "本机" ||
+                            alarm.targetDevice == "全部设备" ||
+                            alarm.targetDevice.startsWith("来自 ") ||
+                            alarm.targetDevice.equals(myDevice, ignoreCase = true)
+                        if (isForLocal) {
+                            scheduler.schedule(alarm)
+                            count++
+                        }
+                    }
+                    AlarmDiagLogger.log(appCtx, "SelfHeal", "rescheduleAll ($reason): count=$count")
+                } catch (e: Exception) {
+                    AlarmDiagLogger.log(appCtx, "SelfHeal", "rescheduleAll ($reason) error: ${e.message}")
+                }
             }
         }
 

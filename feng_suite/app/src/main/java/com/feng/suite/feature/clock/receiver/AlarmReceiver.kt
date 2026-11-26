@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.PowerManager
+import com.feng.suite.feature.clock.alarm.AlarmDiagLogger
 import com.feng.suite.feature.clock.alarm.AlarmRinger
 import com.feng.suite.feature.clock.alarm.AlarmScheduler
 import com.feng.suite.feature.clock.data.AlarmDatabase
@@ -25,26 +26,39 @@ class AlarmReceiver : BroadcastReceiver() {
         when (action) {
             ACTION_ALARM_TRIGGER -> {
                 // 1. 瞬间获取临时 PARTIAL_WAKE_LOCK，衔接 Service 启动空隙，防止 CPU 闪退休眠
+                // 注意：严禁将 PARTIAL_WAKE_LOCK 与 ACQUIRE_CAUSES_WAKEUP 按位或，否则 PowerManager.validateWakeLockParameters 会直接抛 IllegalArgumentException！
                 try {
                     val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
                     val wakeLock = pm?.newWakeLock(
-                        PowerManager.PARTIAL_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                        PowerManager.PARTIAL_WAKE_LOCK,
                         "FengSuite:AlarmReceiverBridge"
+                    )?.apply {
+                        setReferenceCounted(false)
+                        acquire(15 * 1000L) // 15秒足够前台服务接管
+                    }
+                    AlarmDiagLogger.log(
+                        context,
+                        "Receiver",
+                        "TRIGGER id=$alarmId (${String.format("%02d:%02d", hour, minute)} $label), wakeLock=${wakeLock?.isHeld}"
                     )
-                    wakeLock?.acquire(10 * 1000L) // 10秒足够服务接管
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    AlarmDiagLogger.log(context, "Receiver", "WakeLock error: ${e.message}")
                 }
 
                 // 2. 启动前台响铃服务（AlarmRinger Foreground Service 挂载通知与唤醒锁）
-                AlarmRinger.start(
-                    context = context,
-                    alarmId = alarmId,
-                    hour = hour,
-                    minute = minute,
-                    label = label,
-                    isVibrate = isVibrate,
-                    snoozeMinutes = snoozeMinutes
-                )
+                try {
+                    AlarmRinger.start(
+                        context = context,
+                        alarmId = alarmId,
+                        hour = hour,
+                        minute = minute,
+                        label = label,
+                        isVibrate = isVibrate,
+                        snoozeMinutes = snoozeMinutes
+                    )
+                } catch (e: Exception) {
+                    AlarmDiagLogger.log(context, "Receiver", "Start AlarmRinger error: ${e.message}")
+                }
 
                 // 3. 重复闹钟立即原子排期下一次！单次闹钟设为关闭。使用 goAsync() 严防进程提前被强杀
                 if (alarmId > 0) {
@@ -56,12 +70,14 @@ class AlarmReceiver : BroadcastReceiver() {
                             if (alarm != null) {
                                 if (alarm.daysBitmask == 0) {
                                     db.alarmDao().updateAlarm(alarm.copy(isEnabled = false))
+                                    AlarmDiagLogger.log(context, "Receiver", "One-shot alarm id=$alarmId disabled after trigger")
                                 } else {
                                     val scheduler = AlarmScheduler(context)
                                     scheduler.schedule(alarm)
                                 }
                             }
-                        } catch (_: Exception) {
+                        } catch (e: Exception) {
+                            AlarmDiagLogger.log(context, "Receiver", "Reschedule error: ${e.message}")
                         } finally {
                             pendingResult.finish()
                         }
@@ -70,6 +86,7 @@ class AlarmReceiver : BroadcastReceiver() {
             }
 
             ACTION_SNOOZE -> {
+                AlarmDiagLogger.log(context, "Receiver", "SNOOZE id=$alarmId ($snoozeMinutes min)")
                 AlarmRinger.stop(context)
                 if (alarmId > 0) {
                     val scheduler = AlarmScheduler(context)
@@ -78,6 +95,7 @@ class AlarmReceiver : BroadcastReceiver() {
             }
 
             ACTION_DISMISS -> {
+                AlarmDiagLogger.log(context, "Receiver", "DISMISS id=$alarmId")
                 AlarmRinger.stop(context)
             }
         }

@@ -69,6 +69,11 @@ class AlarmRinger : Service() {
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
+        AlarmDiagLogger.log(
+            this,
+            "Ringer",
+            "startForeground ok id=$alarmId (${String.format("%02d:%02d", hour, minute)}), wakeLock=${wakeLock?.isHeld}"
+        )
 
         // 2. 唤醒点亮屏幕并拉起全屏 RingingActivity
         turnOnScreenAndLaunchActivity(alarmId, hour, minute, label, isVibrate, snoozeMinutes)
@@ -82,17 +87,26 @@ class AlarmRinger : Service() {
         return START_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        // 用户在多任务界面划掉卡片时，立即自检并重新加固所有已启用闹钟，防止华为系统因 remove task 连带清理闹钟
+        AlarmDiagLogger.log(this, "Ringer", "onTaskRemoved detected, re-verifying enabled alarms")
+        AlarmScheduler.rescheduleAllEnabledAsync(applicationContext, "Service.onTaskRemoved")
+    }
+
     private fun acquireWakeLock() {
         try {
             val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            // 严禁将 PARTIAL_WAKE_LOCK 与 ACQUIRE_CAUSES_WAKEUP 混用，否则抛 IllegalArgumentException 导致拿不到 CPU 锁
             wakeLock = powerManager?.newWakeLock(
-                PowerManager.PARTIAL_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                PowerManager.PARTIAL_WAKE_LOCK,
                 "FengSuite:AlarmRingerWakeLock"
             )?.apply {
                 setReferenceCounted(false)
                 acquire(10 * 60 * 1000L) // 最多持有 10 分钟唤醒锁安全阀
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            AlarmDiagLogger.log(this, "Ringer", "acquireWakeLock error: ${e.message}")
         }
     }
 

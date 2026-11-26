@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import com.feng.suite.core.mqtt.MqttManager
+import com.feng.suite.feature.clock.alarm.AlarmDiagLogger
 import com.feng.suite.feature.clock.alarm.AlarmScheduler
 import com.feng.suite.feature.clock.data.AlarmDatabase
 import com.feng.suite.feature.todo.reminder.TodoReminderScheduler
@@ -29,6 +30,7 @@ class BootReceiver : BroadcastReceiver() {
                 try {
                     val enabledAlarms = db.alarmDao().getEnabledAlarms()
                     val myDevice = MqttManager.config.value.deviceName
+                    var count = 0
                     for (alarm in enabledAlarms) {
                         val isForLocal = alarm.targetDevice.isBlank() ||
                             alarm.targetDevice == "本机" ||
@@ -37,10 +39,13 @@ class BootReceiver : BroadcastReceiver() {
                             alarm.targetDevice.equals(myDevice, ignoreCase = true)
                         if (isForLocal) {
                             scheduler.schedule(alarm)
+                            count++
                         }
                     }
+                    AlarmDiagLogger.log(context, "BootReceiver", "Restored $count alarms on action=$action")
                     TodoReminderScheduler(context).restoreAll()
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    AlarmDiagLogger.log(context, "BootReceiver", "Error on $action: ${e.message}")
                 } finally {
                     pendingResult.finish()
                 }

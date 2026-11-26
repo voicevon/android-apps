@@ -16,6 +16,7 @@ import com.feng.suite.feature.chat.ui.components.DashboardChatCard
 import com.feng.suite.feature.chat.ui.viewmodel.ChatViewModel
 import com.feng.suite.feature.clock.ui.components.DashboardAlarmCard
 import com.feng.suite.feature.clock.ui.viewmodel.AlarmViewModel
+import com.feng.suite.feature.recorder.service.RecorderStatus
 import com.feng.suite.feature.todo.ui.TodoViewModel
 import com.feng.suite.feature.todo.ui.components.AddEditTodoDialog
 import com.feng.suite.feature.todo.ui.components.DashboardTodoCard
@@ -32,6 +33,8 @@ fun DashboardScreen(
     alarmViewModel: AlarmViewModel,
     todoViewModel: TodoViewModel,
     chatViewModel: ChatViewModel,
+    recorderStatus: RecorderStatus,
+    onToggleRecording: () -> Unit,
     onNavigateTo: (NavItem) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -107,13 +110,16 @@ fun DashboardScreen(
             .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // 1. 顶部 Header：左侧两行日期 + 中右双外地时区芯片 + 最右上角主菜单 (三道杠)
+        // 1. 顶部 Header：左侧两行日期（隐藏录音触发）+ 中右双外地时区芯片 + 最右上角主菜单 (三道杠)
         DashboardHeader(
             nowMillis = nowMillis,
             zone1Id = zone1Id,
             zone1Name = zone1Name,
             zone2Id = zone2Id,
             zone2Name = zone2Name,
+            recorderStatus = recorderStatus,
+            onToggleRecording = onToggleRecording,
+            onOpenRecorder = { onNavigateTo(NavItem.RECORDER) },
             onZoneClick = { editingZoneIndex = it },
             onOpenSettings = { showMqttMenuDialog = true },
             onOpenAbout = { showAboutDialog = true }

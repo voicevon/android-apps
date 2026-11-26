@@ -63,6 +63,7 @@ fun AlarmScreen(
 
     var showEditDialog by remember { mutableStateOf(false) }
     var editingAlarm by remember { mutableStateOf<AlarmEntity?>(null) }
+    var showDiagDialog by remember { mutableStateOf(false) }
 
     val context = androidx.compose.ui.platform.LocalContext.current
     var isIgnoringBattery by remember {
@@ -83,6 +84,11 @@ fun AlarmScreen(
                     }
                 },
                 actions = {
+                    androidx.compose.material3.TextButton(
+                        onClick = { showDiagDialog = true }
+                    ) {
+                        Text("诊断", color = Color.White.copy(alpha = 0.7f), fontSize = 13.sp)
+                    }
                     androidx.compose.material3.TextButton(
                         onClick = {
                             com.feng.suite.feature.clock.alarm.AlarmScheduler.openAutoLaunchSettings(context)
@@ -276,6 +282,70 @@ fun AlarmScreen(
                     targetDevice = targetDevice
                 )
                 showEditDialog = false
+            }
+        )
+    }
+
+    if (showDiagDialog) {
+        val alarmManager = context.getSystemService(android.content.Context.ALARM_SERVICE) as? android.app.AlarmManager
+        val nextSysClock = alarmManager?.nextAlarmClock
+        val nextSysTimeStr = if (nextSysClock != null) {
+            java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.getDefault())
+                .format(java.util.Date(nextSysClock.triggerTime))
+        } else {
+            "无 (系统队列为空)"
+        }
+        var logsText by remember {
+            mutableStateOf(com.feng.suite.feature.clock.alarm.AlarmDiagLogger.getLogs(context))
+        }
+
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { showDiagDialog = false },
+            title = { Text("闹钟黑匣子与防杀诊断", fontWeight = FontWeight.Bold, fontSize = 17.sp) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "系统 RTC 下次唤醒: $nextSysTimeStr\n电池优化豁免: ${if (isIgnoringBattery) "已豁免" else "未豁免"}\n\n" +
+                               "【华为手机必做两步】\n" +
+                               "1. 点击右上角「防杀设置」进入华为启动管理，将 Feng Suite 设为手动管理（允许自启动、关联启动、后台活动）。\n" +
+                               "2. 上滑进入多任务卡片列表，按住 Feng Suite 卡片向下拉出「小锁图标」（华为划掉未加锁卡片会在 20 分钟后强制注销该应用的所有硬件闹钟）。",
+                        fontSize = 12.sp,
+                        color = YellowPrimary
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(220.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color.Black.copy(alpha = 0.4f))
+                            .padding(8.dp)
+                    ) {
+                        LazyColumn {
+                            item {
+                                Text(
+                                    text = logsText.ifBlank { "暂无触发记录" },
+                                    fontSize = 11.sp,
+                                    color = Color.White.copy(alpha = 0.85f)
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                androidx.compose.material3.TextButton(onClick = { showDiagDialog = false }) {
+                    Text("关闭", color = YellowPrimary)
+                }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(
+                    onClick = {
+                        com.feng.suite.feature.clock.alarm.AlarmDiagLogger.clearLogs(context)
+                        logsText = ""
+                    }
+                ) {
+                    Text("清空日志", color = Color.White.copy(alpha = 0.6f))
+                }
             }
         )
     }

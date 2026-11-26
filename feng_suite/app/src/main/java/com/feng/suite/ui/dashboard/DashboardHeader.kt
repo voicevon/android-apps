@@ -1,9 +1,12 @@
 package com.feng.suite.ui.dashboard
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Menu
@@ -19,6 +22,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.feng.suite.feature.recorder.service.RecorderStatus
 import com.feng.suite.ui.theme.CardBorderDark
 import com.feng.suite.ui.theme.TextWhitePrimary
 import com.feng.suite.ui.theme.TextWhiteSecondary
@@ -28,9 +32,11 @@ import java.util.Locale
 import java.util.TimeZone
 
 /**
- * 顶部 Header：左侧两行日期 + 中右双外地时区芯片 + 最右上角主菜单 (三道杠)
- * 日期连续点击 7 次（彩蛋）与菜单「设置」均触发 onOpenSettings
+ * 顶部 Header：左侧两行日期（隐藏录音触发入口）+ 中右双外地时区芯片 + 最右上角主菜单 (三道杠)
+ * - 单击左侧日期：静默开始 / 停止后台录音
+ * - 长按左侧日期：进入隐藏录音管理列表
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun DashboardHeader(
     nowMillis: Long,
@@ -38,6 +44,9 @@ fun DashboardHeader(
     zone1Name: String,
     zone2Id: String,
     zone2Name: String,
+    recorderStatus: RecorderStatus,
+    onToggleRecording: () -> Unit,
+    onOpenRecorder: () -> Unit,
     onZoneClick: (slotIndex: Int) -> Unit,
     onOpenSettings: () -> Unit,
     onOpenAbout: () -> Unit,
@@ -48,9 +57,6 @@ fun DashboardHeader(
     val zone1TimeText = remember(nowMillis, zone1Id) { getWorldTimeString(zone1Id, nowMillis) }
     val zone2TimeText = remember(nowMillis, zone2Id) { getWorldTimeString(zone2Id, nowMillis) }
 
-    // 隐藏 7 连击进入 MQTT 控制中心菜单
-    var dateClickCount by remember { mutableIntStateOf(0) }
-    var lastDateClickTime by remember { mutableLongStateOf(0L) }
     var showMainMenu by remember { mutableStateOf(false) }
 
     Row(
@@ -59,31 +65,39 @@ fun DashboardHeader(
             .padding(bottom = 2.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // 左侧日期：两行显示（10月12日 / 星期一），连续点击 7 次依然作为彩蛋触发设置
+        // 左侧日期：单击静默切换录音，长按进入隐藏录音列表
         Column(
             modifier = Modifier
                 .clip(RoundedCornerShape(8.dp))
-                .clickable {
-                    val now = System.currentTimeMillis()
-                    if (now - lastDateClickTime < 500L) {
-                        dateClickCount++
-                        if (dateClickCount >= 7) {
-                            dateClickCount = 0
-                            onOpenSettings()
-                        }
-                    } else {
-                        dateClickCount = 1
-                    }
-                    lastDateClickTime = now
-                }
+                .combinedClickable(
+                    onClick = onToggleRecording,
+                    onLongClick = onOpenRecorder
+                )
                 .padding(horizontal = 4.dp, vertical = 2.dp)
         ) {
-            Text(
-                text = monthDayText,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.Bold,
-                color = TextWhitePrimary
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = monthDayText,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextWhitePrimary
+                )
+                if (recorderStatus != RecorderStatus.IDLE) {
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(5.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (recorderStatus == RecorderStatus.PAUSED) {
+                                    Color(0xFFF59E0B).copy(alpha = 0.75f)
+                                } else {
+                                    Color(0xFFEF4444).copy(alpha = 0.75f)
+                                }
+                            )
+                    )
+                }
+            }
             Text(
                 text = weekdayText,
                 fontSize = 12.sp,
