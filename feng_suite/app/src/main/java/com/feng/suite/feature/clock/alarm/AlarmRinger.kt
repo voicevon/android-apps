@@ -84,7 +84,7 @@ class AlarmRinger : Service() {
         // 2. 唤醒点亮屏幕并拉起全屏 RingingActivity
         turnOnScreenAndLaunchActivity(alarmId, hour, minute, label, isVibrate, snoozeMinutes)
 
-        // 3. 清理可能残留的上一轮响铃状态，启动 60 秒对数渐强铃声（前 60 秒不振动，60 秒后若仍未关闭再兜底振动）
+        // 3. 清理可能残留的上一轮响铃状态，启动 120 秒对数渐强铃声（前 120 秒不振动，120 秒后若仍未关闭再兜底振动）
         stopAudioAndVibration()
         startSound(this)
         startVolumeRamp(isVibrate)
@@ -418,7 +418,7 @@ class AlarmRinger : Service() {
         const val CHANNEL_ID = "fossify_alarm_channel_v3"
         const val NOTIFICATION_ID = 10001
 
-        const val VOLUME_RAMP_DURATION_MS = 60_000L
+        const val VOLUME_RAMP_DURATION_MS = 120_000L
         const val VOLUME_RAMP_STEP_MS = 250L
         const val MIN_ALARM_VOLUME = 0.01f
         const val MAX_ALARM_VOLUME = 1.0f
